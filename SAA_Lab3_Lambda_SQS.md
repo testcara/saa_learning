@@ -21,11 +21,8 @@ SQS 主队列 -> 重试超过 maxReceiveCount -> SQS 死信队列 DLQ
 为什么这样设计（考点）：
 
     解耦：生产者和消费者互不等待，流量高峰由 SQS 缓冲。
-
     弹性：Lambda 根据队列消息数自动并发扩展，无需管理服务器。
-
     容错：坏消息不会卡死整个系统，重试失败后进入 DLQ。
-
     成本：没有常驻 EC2/ALB，按请求计费。
 
 🛠️ 阶段一：创建 DynamoDB 表
@@ -84,41 +81,67 @@ SQS 主队列 -> 重试超过 maxReceiveCount -> SQS 死信队列 DLQ
     点击 “创建函数”。
     在函数代码区域，替换为以下代码并点击 Deploy（部署）：
 ```python
-python
-
 import json
+import os
+from decimal import Decimal
 import boto3
 
-dynamodb = boto3.resource('dynamodb')
-table = dynamodb.Table('SAA-Orders')
+TABLE_NAME = os.environ.get("TABLE_NAME", "SAA-Orders")
+REGION = os.environ.get("AWS_REGION", "us-east-1")
+
+dynamodb = boto3.resource("dynamodb", region_name=REGION)
+table = dynamodb.Table(TABLE_NAME)
+
+
+def convert_floats_to_decimal(obj):
+    if isinstance(obj, dict):
+        return {k: convert_floats_to_decimal(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [convert_floats_to_decimal(item) for item in obj]
+    if isinstance(obj, float):
+        return Decimal(str(obj))
+    return obj
+
 
 def lambda_handler(event, context):
-    print("Received event:", json.dumps(event))
-    # SQS 触发时，消息在 Records 里
-    for record in event.get('Records', []):
-        body = record['body']
-        print("Message body:", body)
+    print("Received event:", json.dumps(event, default=str))
 
-        # 故意模拟一条坏消息：body 为 "bad" 或不是合法 JSON
-        if body.strip().lower() == "bad":
-            raise Exception("Simulated processing failure for bad message")
+    for record in event.get("Records", []):
+        body = record.get("body", "")
+        message_id = record.get("messageId", "unknown")
+        print(f"Processing message {message_id}: {body}")
 
         try:
-            data = json.loads(body)
-            order_id = data.get('order_id')
-            amount = data.get('amount', 0)
-        except Exception:
-            # 非 JSON 也当作失败，触发重试并最终进 DLQ
-            raise Exception("Invalid message format")
+            if body.strip().lower() == "bad":
+                raise ValueError("Simulated processing failure for bad message")
 
-        if not order_id:
-            raise Exception("Missing order_id")
+            try:
+                data = json.loads(body)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"Invalid JSON: {e}")
 
-        table.put_item(Item={
-            'order_id': str(order_id),
-            'amount': amount
-        })
-        print(f"Saved order {order_id}")
+            order_id = data.get("order_id")
+            if not order_id:
+                raise ValueError("Missing order_id")
+
+            amount = data.get("amount", 0)
+
+            item = convert_floats_to_decimal({
+                "order_id": str(order_id),
+                "amount": amount
+            })
+
+            table.put_item(Item=item)
+            print(f"Saved order {order_id} with amount {amount}")
+
+        except Exception as e:
+            print(f"Error processing message {message_id}: {e}")
+            raise
+
+    return {
+        "statusCode": 200,
+        "body": json.dumps({"status": "success"})
+    }
 ```
     向下滚动到 “触发器” -> 点击 “添加触发器”：
         触发器类型：SQS
