@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # AWS 收费资源批量清理脚本
-# 支持：CloudFront/OAC/OAI、S3、EventBridge、SNS、SQS、Lambda、RDS、VPC、IAM
+# 支持：CloudFront/OAC/OAI、S3、EventBridge、SNS、SQS、Lambda、RDS、
+#       VPC/Endpoint、IAM、Secrets Manager、KMS
 # 支持 dry-run / force-delete，多区域
 # 依赖：aws cli v2, jq
 # 用法:
@@ -115,7 +116,6 @@ fi
 cleanup_cloudfront() {
     log_info "=== 全局 CloudFront 清理 ==="
 
-    # 1. Distributions
     local dist_ids
     dist_ids=$(aws cloudfront list-distributions \
         --query "DistributionList.Items[].Id" --output text 2>/dev/null || true)
@@ -179,7 +179,6 @@ cleanup_cloudfront() {
         rm -f "$tmp_cfg"
     done
 
-    # 2. OAC
     local oac_ids
     oac_ids=$(aws cloudfront list-origin-access-controls \
         --query "OriginAccessControlList.Items[].Id" --output text 2>/dev/null || true)
@@ -203,7 +202,6 @@ cleanup_cloudfront() {
         fi
     done
 
-    # 3. OAI
     local oai_ids
     oai_ids=$(aws cloudfront list-cloud-front-origin-access-identities \
         --query "CloudFrontOriginAccessIdentityList.Items[].Id" --output text 2>/dev/null || true)
@@ -273,7 +271,7 @@ cleanup_s3() {
 }
 
 # ==============================================================================
-# 全局 IAM 清理（排除服务关联角色）
+# 全局 IAM 清理
 # ==============================================================================
 cleanup_iam() {
     log_info "=== 全局 IAM 清理 ==="
@@ -299,7 +297,6 @@ cleanup_iam() {
 
         log_info "清理 IAM Role: $role"
 
-        # 分离托管策略
         local attached
         attached=$(aws iam list-attached-role-policies --role-name "$role" \
             --query "AttachedPolicies[].PolicyArn" --output text 2>/dev/null || true)
@@ -307,7 +304,6 @@ cleanup_iam() {
             aws iam detach-role-policy --role-name "$role" --policy-arn "$arn" >/dev/null 2>&1 || true
         done
 
-        # 删除内联策略
         local inline
         inline=$(aws iam list-role-policies --role-name "$role" \
             --query "PolicyNames[]" --output text 2>/dev/null || true)
@@ -315,7 +311,6 @@ cleanup_iam() {
             aws iam delete-role-policy --role-name "$role" --policy-name "$pn" >/dev/null 2>&1 || true
         done
 
-        # 移除实例配置文件
         local ips
         ips=$(aws iam list-instance-profiles-for-role --role-name "$role" \
             --query "InstanceProfiles[].InstanceProfileName" --output text 2>/dev/null || true)
@@ -325,7 +320,6 @@ cleanup_iam() {
             aws iam delete-instance-profile --instance-profile-name "$ip" >/dev/null 2>&1 || true
         done
 
-        # 删除角色，忽略受保护/已不存在
         if ! aws iam delete-role --role-name "$role" 2>/tmp/iam_delete_err; then
             if grep -qE "UnmodifiableEntity|NoSuchEntity" /tmp/iam_delete_err; then
                 log_warn "跳过受保护/已不存在的 IAM Role: $role"
@@ -336,7 +330,6 @@ cleanup_iam() {
         fi
     done
 
-    # 清理孤立的本地策略（未被任何实体附加）
     local policies
     policies=$(aws iam list-policies --scope Local --output json 2>/dev/null | jq -r '.Policies[]?.Arn' 2>/dev/null || true)
     for arn in $(filter_valid $policies); do
@@ -375,7 +368,7 @@ cleanup_region() {
         execute_or_print "ASG: $asg" aws autoscaling delete-auto-scaling-group --region "$region" --auto-scaling-group-name "$asg" --force-delete
     done
 
-    # 2. ALB / NLB（删除后等待）
+    # 2. ALB / NLB
     local lbs
     lbs=$(aws elbv2 describe-load-balancers --region "$region" --query "LoadBalancers[].LoadBalancerArn" --output text 2>/dev/null || true)
     for lb in $(filter_valid $lbs); do
@@ -392,7 +385,7 @@ cleanup_region() {
         execute_or_print "TargetGroup: $tg" aws elbv2 delete-target-group --region "$region" --target-group-arn "$tg"
     done
 
-    # 4. RDS：先删只读副本，再删主库
+    # 4. RDS
     local rds_replicas
     rds_replicas=$(aws rds describe-db-instances --region "$region" \
         --query "DBInstances[?ReadReplicaSourceDBInstanceIdentifier!=null].DBInstanceIdentifier" --output text 2>/dev/null || true)
@@ -436,7 +429,6 @@ cleanup_region() {
     # 6. EventBridge
     log_info "清理 EventBridge ($region)"
 
-    # 6.1 默认总线的非托管规则
     local default_rules
     default_rules=$(aws events list-rules --region "$region" --event-bus-name default --output json 2>/dev/null \
         | jq -r '.Rules[]? | select(.ManagedBy == null or .ManagedBy == "") | .Name' 2>/dev/null || true)
@@ -458,7 +450,6 @@ cleanup_region() {
             aws events delete-rule --region "$region" --name "$rule" --event-bus-name default --force
     done
 
-    # 6.2 自定义总线、其规则、目标，最后删除总线
     local buses
     buses=$(aws events list-event-buses --region "$region" --output json 2>/dev/null \
         | jq -r '.EventBuses[]? | select(.Name != "default") | .Name' 2>/dev/null || true)
@@ -493,7 +484,6 @@ cleanup_region() {
             aws events delete-event-bus --region "$region" --name "$bus"
     done
 
-    # 6.3 EventBridge Archive / API Destination / Connection（如果存在）
     local archives
     archives=$(aws events list-archives --region "$region" --query "Archives[].ArchiveName" --output text 2>/dev/null || true)
     for a in $(filter_valid $archives); do
@@ -512,7 +502,7 @@ cleanup_region() {
         execute_or_print "EventBridge Connection: $c" aws events delete-connection --region "$region" --name "$c"
     done
 
-    # 7. SNS：取消订阅并删除 Topic
+    # 7. SNS
     log_info "清理 SNS ($region)"
     local topics
     topics=$(aws sns list-topics --region "$region" --query "Topics[].TopicArn" --output text 2>/dev/null || true)
@@ -537,7 +527,7 @@ cleanup_region() {
             aws sns delete-topic --region "$region" --topic-arn "$topic_arn"
     done
 
-    # 8. Lambda：先删 Event Source Mapping，再删函数
+    # 8. Lambda
     local esms
     esms=$(aws lambda list-event-source-mappings --region "$region" \
         --query "EventSourceMappings[].UUID" --output text 2>/dev/null || true)
@@ -550,6 +540,16 @@ cleanup_region() {
     lambdas=$(aws lambda list-functions --region "$region" --query "Functions[].FunctionName" --output text 2>/dev/null || true)
     for fn in $(filter_valid $lambdas); do
         execute_or_print "Lambda函数: $fn" aws lambda delete-function --region "$region" --function-name "$fn"
+    done
+
+    # 8.1 Secrets Manager
+    log_info "清理 Secrets Manager ($region)"
+    local secrets
+    secrets=$(aws secretsmanager list-secrets --region "$region" --output json 2>/dev/null \
+        | jq -r '.SecretList[]?.ARN' 2>/dev/null || true)
+    for secret_arn in $(filter_valid $secrets); do
+        execute_or_print "Secrets Manager: $secret_arn" \
+            aws secretsmanager delete-secret --region "$region" --secret-id "$secret_arn" --force-delete-without-recovery
     done
 
     # 9. SQS
@@ -607,13 +607,33 @@ cleanup_region() {
         execute_or_print "EBS快照: $snap" aws ec2 delete-snapshot --region "$region" --snapshot-id "$snap"
     done
 
-    # 16. Interface VPC Endpoint
-    local vpce_interfaces
-    vpce_interfaces=$(aws ec2 describe-vpc-endpoints --region "$region" \
-        --filters "Name=vpc-endpoint-type,Values=Interface" --query "VpcEndpoints[].VpcEndpointId" --output text 2>/dev/null || true)
-    for vpce in $(filter_valid $vpce_interfaces); do
-        execute_or_print "接口型VPC端点: $vpce" aws ec2 delete-vpc-endpoints --region "$region" --vpc-endpoint-ids "$vpce"
+    # 16. 所有 VPC Endpoint（Interface + Gateway + GWLB），并等待删除完成释放 ENI
+    log_info "清理 VPC Endpoints ($region)"
+    local vpce_ids
+    vpce_ids=$(aws ec2 describe-vpc-endpoints --region "$region" \
+        --query "VpcEndpoints[?State!='deleted'].VpcEndpointId" --output text 2>/dev/null || true)
+    for vpce in $(filter_valid $vpce_ids); do
+        execute_or_print "VPC端点: $vpce" \
+            aws ec2 delete-vpc-endpoints --region "$region" --vpc-endpoint-ids "$vpce"
     done
+
+    if [[ "$MODE" == "delete" ]]; then
+        log_info "等待 VPC Endpoints 删除完成..."
+        local vpce_waiting=1
+        for ((i=0; i<40; i=i+1)); do
+            local remain_vpces
+            remain_vpces=$(aws ec2 describe-vpc-endpoints --region "$region" \
+                --query "VpcEndpoints[?State!='deleted'].VpcEndpointId" --output text 2>/dev/null || true)
+            if [[ -z "$(filter_valid $remain_vpces)" ]]; then
+                vpce_waiting=0
+                break
+            fi
+            sleep 5
+        done
+        if [[ "$vpce_waiting" -eq 1 ]]; then
+            log_warn "VPC Endpoints 仍有未删除项，可能影响后续 ENI/SG/子网删除"
+        fi
+    fi
 
     # 17. NAT Gateway
     local nat_gws
@@ -635,13 +655,47 @@ cleanup_region() {
         execute_or_print "弹性EIP: $eip" aws ec2 release-address --region "$region" --allocation-id "$eip"
     done
 
-    # 19. 安全组（排除 default）
-    local sgs
-    sgs=$(aws ec2 describe-security-groups --region "$region" \
-        --query "SecurityGroups[?GroupName!='default'].GroupId" --output text 2>/dev/null || true)
-    for sg in $(filter_valid $sgs); do
-        execute_or_print "安全组: $sg" aws ec2 delete-security-group --region "$region" --group-id "$sg"
+    # 18.1 清理残留的 available ENI（Lambda/Endpoint 删除后可能延迟释放）
+    local avail_enis
+    avail_enis=$(aws ec2 describe-network-interfaces --region "$region" \
+        --filters "Name=status,Values=available" \
+        --query "NetworkInterfaces[].NetworkInterfaceId" --output text 2>/dev/null || true)
+    for eni in $(filter_valid $avail_enis); do
+        execute_or_print "可用ENI: $eni" \
+            aws ec2 delete-network-interface --region "$region" --network-interface-id "$eni"
     done
+
+    # 19. 安全组（多轮重试，处理 SG 相互引用和 ENI 延迟释放）
+    if [[ "$MODE" == "delete" ]]; then
+        log_info "清理安全组 ($region)..."
+        for ((round=1; round<=6; round=round+1)); do
+            local sgs_round
+            sgs_round=$(aws ec2 describe-security-groups --region "$region" \
+                --query "SecurityGroups[?GroupName!='default'].GroupId" --output text 2>/dev/null || true)
+            if [[ -z "$(filter_valid $sgs_round)" ]]; then
+                break
+            fi
+            for sg in $(filter_valid $sgs_round); do
+                aws ec2 delete-security-group --region "$region" --group-id "$sg" >/dev/null 2>&1 || true
+            done
+            sleep 5
+        done
+
+        local sgs_remain
+        sgs_remain=$(aws ec2 describe-security-groups --region "$region" \
+            --query "SecurityGroups[?GroupName!='default'].GroupId" --output text 2>/dev/null || true)
+        for sg in $(filter_valid $sgs_remain); do
+            log_warn "安全组仍残留，可能被其他资源引用: $sg"
+            FAIL_COUNT=$((FAIL_COUNT + 1))
+        done
+    else
+        local sgs
+        sgs=$(aws ec2 describe-security-groups --region "$region" \
+            --query "SecurityGroups[?GroupName!='default'].GroupId" --output text 2>/dev/null || true)
+        for sg in $(filter_valid $sgs); do
+            execute_or_print "安全组: $sg" aws ec2 delete-security-group --region "$region" --group-id "$sg"
+        done
+    fi
 
     # 20. 子网
     local subnets
@@ -650,7 +704,7 @@ cleanup_region() {
         execute_or_print "子网: $subnet" aws ec2 delete-subnet --region "$region" --subnet-id "$subnet"
     done
 
-    # 21. 删除 VPC 前清 IGW / 自定义路由表 / 自定义 NACL
+    # 21. 删除 VPC 前清自定义路由表 / IGW / 非默认 NACL
     local rts
     rts=$(aws ec2 describe-route-tables --region "$region" \
         --query "RouteTables[?length(Associations[?Main==\`true\`])==\`0\`].RouteTableId" --output text 2>/dev/null || true)
@@ -692,6 +746,42 @@ cleanup_region() {
         --query 'Vpcs[?IsDefault==`false`].VpcId' --output text 2>/dev/null || true)
     for vpc in $(filter_valid $vpcs); do
         execute_or_print "VPC: $vpc" aws ec2 delete-vpc --region "$region" --vpc-id "$vpc"
+    done
+
+    # 23. KMS（区域末尾：先删自定义别名，再计划删除客户托管密钥）
+    log_info "清理 KMS ($region)"
+
+    local kms_aliases
+    kms_aliases=$(aws kms list-aliases --region "$region" --output json 2>/dev/null \
+        | jq -r '.Aliases[]? | select((.AliasName // "") | startswith("alias/aws/") | not) | .AliasName' 2>/dev/null || true)
+    for alias in $(filter_valid $kms_aliases); do
+        execute_or_print "KMS Alias: $alias" \
+            aws kms delete-alias --region "$region" --alias-name "$alias"
+    done
+
+    local kms_keys
+    kms_keys=$(aws kms list-keys --region "$region" --query "Keys[].KeyId" --output text 2>/dev/null || true)
+    for key_id in $(filter_valid $kms_keys); do
+        local key_manager key_state
+        key_manager=$(aws kms describe-key --region "$region" --key-id "$key_id" \
+            --query 'KeyMetadata.KeyManager' --output text 2>/dev/null || true)
+        key_state=$(aws kms describe-key --region "$region" --key-id "$key_id" \
+            --query 'KeyMetadata.KeyState' --output text 2>/dev/null || true)
+
+        if [[ "$key_manager" != "CUSTOMER" ]]; then
+            continue
+        fi
+        if [[ "$key_state" == "PendingDeletion" ]]; then
+            continue
+        fi
+
+        if [[ "$MODE" == "dry-run" ]]; then
+            echo "  [DRY-RUN] 发现资源: KMS Key: $key_id"
+            echo "            -> 命令: aws kms schedule-key-deletion --region $region --key-id $key_id --pending-window-in-days 7"
+        else
+            execute_or_print "KMS Key: $key_id" \
+                aws kms schedule-key-deletion --region "$region" --key-id "$key_id" --pending-window-in-days 7
+        fi
     done
 }
 
