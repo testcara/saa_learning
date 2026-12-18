@@ -229,6 +229,9 @@ cleanup_cloudfront() {
 # ==============================================================================
 # 全局 S3 清理
 # ==============================================================================
+# ==============================================================================
+# 全局 S3 清理
+# ==============================================================================
 cleanup_s3() {
     log_info "=== 全局 S3 存储桶清理 ==="
     local all_buckets
@@ -242,30 +245,55 @@ cleanup_s3() {
         fi
 
         if [[ "$MODE" == "dry-run" ]]; then
-            execute_or_print "S3桶[$bucket]，区域:$bucket_region" aws s3 rb "s3://$bucket" --force
+            echo "  [DRY-RUN] 发现资源: S3桶[$bucket]，区域:$bucket_region"
+            echo "            -> 步骤: 删除 replication 配置（如有）-> 清空 Versions/DeleteMarkers -> aws s3 rb --force"
             continue
         fi
 
+        # 1) 若桶有 CRR/SRR 复制配置，先删除，避免删桶时被引用阻塞
+        local repl_cfg
+        repl_cfg=$(aws s3api get-bucket-replication \
+            --bucket "$bucket" \
+            --region "$bucket_region" 2>/dev/null || true)
+        if [[ -n "$repl_cfg" && "$repl_cfg" != "None" ]]; then
+            log_info "删除 S3[$bucket] replication 配置"
+            aws s3api delete-bucket-replication \
+                --bucket "$bucket" \
+                --region "$bucket_region" >/dev/null 2>&1 \
+                || log_warn "删除 S3[$bucket] replication 配置失败"
+        fi
+
+        # 2) 清空版本化桶：Versions + DeleteMarkers
         log_info "清空版本化桶 $bucket"
         local ver_json
-        ver_json=$(aws s3api list-object-versions --bucket "$bucket" --output json 2>/dev/null || true)
+        ver_json=$(aws s3api list-object-versions \
+            --bucket "$bucket" \
+            --region "$bucket_region" \
+            --output json 2>/dev/null || true)
 
         if [[ -n "$ver_json" ]]; then
             local versions_arr
             versions_arr=$(echo "$ver_json" | jq -c '.Versions[]? | {Key:.Key,VersionId:.VersionId}' | jq -s '.' 2>/dev/null || echo '[]')
             if [[ "$versions_arr" != "[]" && -n "$versions_arr" ]]; then
-                aws s3api delete-objects --bucket "$bucket" --delete "{\"Objects\": $versions_arr}" >/dev/null 2>&1 \
+                aws s3api delete-objects \
+                    --bucket "$bucket" \
+                    --region "$bucket_region" \
+                    --delete "{\"Objects\": $versions_arr}" >/dev/null 2>&1 \
                     || log_warn "删除 S3[$bucket] Versions 失败"
             fi
 
             local markers_arr
             markers_arr=$(echo "$ver_json" | jq -c '.DeleteMarkers[]? | {Key:.Key,VersionId:.VersionId}' | jq -s '.' 2>/dev/null || echo '[]')
             if [[ "$markers_arr" != "[]" && -n "$markers_arr" ]]; then
-                aws s3api delete-objects --bucket "$bucket" --delete "{\"Objects\": $markers_arr}" >/dev/null 2>&1 \
+                aws s3api delete-objects \
+                    --bucket "$bucket" \
+                    --region "$bucket_region" \
+                    --delete "{\"Objects\": $markers_arr}" >/dev/null 2>&1 \
                     || log_warn "删除 S3[$bucket] DeleteMarkers 失败"
             fi
         fi
 
+        # 3) 删除桶本身（--force 会兜底删非版本化对象）
         execute_or_print "S3桶[$bucket]，区域:$bucket_region" aws s3 rb "s3://$bucket" --force
     done
 }
@@ -276,6 +304,12 @@ cleanup_s3() {
 cleanup_iam() {
     log_info "=== 全局 IAM 清理 ==="
 
+    # ------------------------------------------------------------------
+    # 1. 删除非服务关联角色
+    #    排除：
+    #      - /aws-service-role/、/service-role/ 下的服务关联角色
+    #      - AWSServiceRole*、AWSReservedSSO_*、OrganizationAccountAccessRole、aws-*
+    # ------------------------------------------------------------------
     local roles
     roles=$(aws iam list-roles --output json 2>/dev/null | jq -r '
         .Roles[]?
@@ -291,35 +325,57 @@ cleanup_iam() {
     for role in $(filter_valid $roles); do
         if [[ "$MODE" == "dry-run" ]]; then
             echo "  [DRY-RUN] 发现资源: IAM Role: $role"
-            echo "            -> 步骤: detach policies -> delete inline policies -> instance profiles -> delete-role"
+            echo "            -> 步骤: 移除权限边界 -> detach 托管策略 -> 删内联策略 -> 移除实例配置文件 -> delete-role"
             continue
         fi
 
         log_info "清理 IAM Role: $role"
 
+        # 0) 移除权限边界（Lab 12 场景；带边界的角色不能直接 delete-role）
+        local boundary_arn
+        boundary_arn=$(aws iam get-role --role-name "$role" \
+            --query 'Role.PermissionsBoundary.PermissionsBoundaryArn' \
+            --output text 2>/dev/null || true)
+        if [[ -n "$boundary_arn" && "$boundary_arn" != "None" ]]; then
+            log_info "移除角色权限边界: $role -> $boundary_arn"
+            aws iam delete-role-permissions-boundary \
+                --role-name "$role" >/dev/null 2>&1 \
+                || log_warn "移除角色权限边界失败: $role"
+        fi
+
+        # 1) detach 托管策略
         local attached
         attached=$(aws iam list-attached-role-policies --role-name "$role" \
             --query "AttachedPolicies[].PolicyArn" --output text 2>/dev/null || true)
         for arn in $(filter_valid $attached); do
-            aws iam detach-role-policy --role-name "$role" --policy-arn "$arn" >/dev/null 2>&1 || true
+            aws iam detach-role-policy \
+                --role-name "$role" \
+                --policy-arn "$arn" >/dev/null 2>&1 || true
         done
 
+        # 2) 删除内联策略
         local inline
         inline=$(aws iam list-role-policies --role-name "$role" \
             --query "PolicyNames[]" --output text 2>/dev/null || true)
         for pn in $(filter_valid $inline); do
-            aws iam delete-role-policy --role-name "$role" --policy-name "$pn" >/dev/null 2>&1 || true
+            aws iam delete-role-policy \
+                --role-name "$role" \
+                --policy-name "$pn" >/dev/null 2>&1 || true
         done
 
+        # 3) 移除实例配置文件
         local ips
         ips=$(aws iam list-instance-profiles-for-role --role-name "$role" \
             --query "InstanceProfiles[].InstanceProfileName" --output text 2>/dev/null || true)
         for ip in $(filter_valid $ips); do
             aws iam remove-role-from-instance-profile \
-                --instance-profile-name "$ip" --role-name "$role" >/dev/null 2>&1 || true
-            aws iam delete-instance-profile --instance-profile-name "$ip" >/dev/null 2>&1 || true
+                --instance-profile-name "$ip" \
+                --role-name "$role" >/dev/null 2>&1 || true
+            aws iam delete-instance-profile \
+                --instance-profile-name "$ip" >/dev/null 2>&1 || true
         done
 
+        # 4) 删除角色（忽略受保护/已不存在）
         if ! aws iam delete-role --role-name "$role" 2>/tmp/iam_delete_err; then
             if grep -qE "UnmodifiableEntity|NoSuchEntity" /tmp/iam_delete_err; then
                 log_warn "跳过受保护/已不存在的 IAM Role: $role"
@@ -330,27 +386,58 @@ cleanup_iam() {
         fi
     done
 
+    # ------------------------------------------------------------------
+    # 2. 删除本地策略（Scope=Local）
+    #    删除前先解除 user / group / role 绑定
+    #    这样能覆盖 Lab 12 里挂在 dev-alice 上的 saa-lab12-alice-assume 等策略
+    # ------------------------------------------------------------------
     local policies
-    policies=$(aws iam list-policies --scope Local --output json 2>/dev/null | jq -r '.Policies[]?.Arn' 2>/dev/null || true)
+    policies=$(aws iam list-policies --scope Local --output json 2>/dev/null \
+        | jq -r '.Policies[]?.Arn' 2>/dev/null || true)
+
     for arn in $(filter_valid $policies); do
         if [[ "$MODE" == "dry-run" ]]; then
             echo "  [DRY-RUN] 发现资源: IAM Local Policy: $arn"
-            echo "            -> 命令: 若未附加则 aws iam delete-policy --policy-arn $arn"
+            echo "            -> 步骤: detach user/group/role -> delete-policy"
             continue
         fi
 
         local entities
-        entities=$(aws iam list-entities-for-policy --policy-arn "$arn" --output json 2>/dev/null || true)
+        entities=$(aws iam list-entities-for-policy \
+            --policy-arn "$arn" \
+            --output json 2>/dev/null || true)
+
         local users groups rps
         users=$(echo "$entities" | jq -r '.PolicyUsers[]?.UserName' 2>/dev/null || true)
         groups=$(echo "$entities" | jq -r '.PolicyGroups[]?.GroupName' 2>/dev/null || true)
         rps=$(echo "$entities" | jq -r '.PolicyRoles[]?.RoleName' 2>/dev/null || true)
 
-        if [[ -z "$users" && -z "$groups" && -z "$rps" ]]; then
-            execute_or_print "IAM Local Policy: $arn" aws iam delete-policy --policy-arn "$arn"
-        else
-            log_warn "跳过仍被附加的 IAM Policy: $arn"
-        fi
+        # 解除 user 绑定（Lab 12 dev-alice 场景）
+        for u in $(filter_valid $users); do
+            aws iam detach-user-policy \
+                --user-name "$u" \
+                --policy-arn "$arn" >/dev/null 2>&1 \
+                || log_warn "解绑 user 策略失败: $u / $arn"
+        done
+
+        # 解除 group 绑定
+        for g in $(filter_valid $groups); do
+            aws iam detach-group-policy \
+                --group-name "$g" \
+                --policy-arn "$arn" >/dev/null 2>&1 \
+                || log_warn "解绑 group 策略失败: $g / $arn"
+        done
+
+        # 解除 role 绑定（大多数已随角色删除，这里兜底）
+        for r in $(filter_valid $rps); do
+            aws iam detach-role-policy \
+                --role-name "$r" \
+                --policy-arn "$arn" >/dev/null 2>&1 \
+                || log_warn "解绑 role 策略失败: $r / $arn"
+        done
+
+        # 现在可以删策略
+        execute_or_print "IAM Local Policy: $arn" aws iam delete-policy --policy-arn "$arn"
     done
 }
 
@@ -599,6 +686,19 @@ cleanup_region() {
     for vol in $(filter_valid $volumes); do
         execute_or_print "未挂载EBS卷: $vol" aws ec2 delete-volume --region "$region" --volume-id "$vol"
     done
+
+    # 14.5 取消注册自有 AMI（否则底层快照删不掉）
+    local own_amis
+    own_amis=$(aws ec2 describe-images --region "$region" --owners self \
+        --query "Images[].ImageId" --output text 2>/dev/null || true)
+    for ami in $(filter_valid $own_amis); do
+        execute_or_print "自有AMI: $ami" \
+            aws ec2 deregister-image --region "$region" --image-id "$ami"
+    done
+
+    if [[ "$MODE" == "delete" && -n "$(filter_valid $own_amis)" ]]; then
+        sleep 5
+    fi
 
     # 15. EBS 快照
     local snaps
